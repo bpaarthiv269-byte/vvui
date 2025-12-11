@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Enhanced Car Game — Coins, Upgrades & Sounds</title>
+  <style>
+    html,body{height:100%;margin:0;background:#0b0f14;color:#fff;font-family:system-ui,-apple-system,Segoe UI,Roboto,'Helvetica Neue',Arial}
+    .wrap{display:flex;align-items:flex-start;justify-content:center;gap:18px;padding:18px}
+    canvas{background:linear-gradient(#202634,#0f1114);border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,0.6)}
+    .panel{width:360px;max-width:36vw}
+    h1{font-size:18px;margin:0 0 8px}
+    .controls{font-size:14px;line-height:1.6}
+    button{margin-top:8px;padding:8px 12px;border-radius:8px;border:0;background:#2b8cff;color:#fff;cursor:pointer}
+    .small{font-size:13px;opacity:0.9}
+    .shop{margin-top:10px;border-radius:10px;padding:8px;background:linear-gradient(90deg,#0f1720,#0b1320)}
+    .stat{display:flex;justify-content:space-between;margin:6px 0}
+    footer{margin-top:14px;font-size:12px;color:#9aa3b2}
+    @media (max-width:900px){.wrap{flex-direction:column;align-items:center}.panel{max-width:100%}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="game" width="820" height="520"></canvas>
+
+    <div class="panel">
+      <h1>Enhanced Car Game</h1>
+      <div class="controls">
+        <p><strong>New features added:</strong></p>
+        <ul>
+          <li>Sound effects (engine hum, coin, crash)</li>
+          <li>Collect coins and buy upgrades in the in-game shop</li>
+          <li>Multiple levels / difficulty scaling</li>
+          <li>Cycle car colors and road style</li>
+        </ul>
+
+        <p class="small"><strong>Controls:</strong></p>
+        <ul class="small">
+          <li>← / A and → / D — steer</li>
+          <li>↑ / W — accelerate, ↓ / S — brake</li>
+          <li>Space — boost (short)</li>
+          <li>R — restart • U — open / close shop</li>
+          <li>C — change car color • V — toggle road design</li>
+        </ul>
+
+        <div class="shop" id="shopPanel">
+          <strong>Shop (Press U)</strong>
+          <div id="shopContent">
+            <!-- shop dynamically populated -->
+          </div>
+        </div>
+
+        <div style="margin-top:8px">
+          <button id="restart">Restart</button>
+        </div>
+
+        <div style="margin-top:10px">
+          <div class="stat"><span>Coins:</span><span id="coinCount">0</span></div>
+          <div class="stat"><span>Level:</span><span id="levelDisplay">1</span></div>
+          <div class="stat"><span>Best Score:</span><span id="bestScore">0</span></div>
+        </div>
+
+        <footer>Tip: collect coins from golden pickups. Use them to upgrade top speed, boost duration, or get a one-time shield.</footer>
+      </div>
+    </div>
+  </div>
+
+<script>
+// ------------------ Canvas & core state ------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+let keys = {}, touches = {};
+let lastTime = performance.now();
+let gameOver = false;
+let score = 0, distance = 0;
+let coinsCollected = 0;
+let bestScore = Number(localStorage.getItem('bestScore') || 0);
+let level = 1;
+let obstacles = [], pickups = [];
+let obstacleTimer = 0;
+
+const road = { x: W/2 - 180, width: 360, laneCount: 3, design: 0 };
+const carSkins = ['#ff4646','#4cd97b','#3db2ff','#ffd24d','#c87cff'];
+let carSkinIndex = 0;
+
+const upgrades = {
+  maxSpeed: {level:0, baseCost:10, value:6},
+  boostPower: {level:0, baseCost:12, value:1},
+  shield: {level:0, baseCost:30, value:1}
+};
+let shieldActive = false;
+let shieldLeft = 0; // counts
+
+const car = { x: W/2, y: H-110, width:40, height:70, angle:0, speed:0, maxSpeed:6, accel:0.14, brake:0.25, friction:0.02 };
+
+// ------------------ Audio (WebAudio for simple, no external files) ------------------
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function tone(freq, type='sine', when=0, duration=0.08, gain=0.08){
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.value = gain;
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(audioCtx.currentTime + when); o.stop(audioCtx.currentTime + when + duration);
+}
+function playCoin(){ tone(1200,'sine',0,0.06,0.12); tone(1700,'sine',0.02,0.04,0.08); }
+function playCrash(){ tone(120,'sawtooth',0,0.18,0.18); tone(60,'sine',0.02,0.22,0.12); }
+function playBoost(){ tone(900,'triangle',0,0.08,0.07); }
+function engineHum(){
+  // subtle engine hum based on speed (create or update an oscillator)
+  if(!engineHum.osc){
+    engineHum.osc = audioCtx.createOscillator();
+    engineHum.g = audioCtx.createGain();
+    engineHum.osc.type = 'sine'; engineHum.osc.frequency.value = 60;
+    engineHum.g.gain.value = 0.01;
+    engineHum.osc.connect(engineHum.g); engineHum.g.connect(audioCtx.destination);
+    engineHum.osc.start();
+  }
+  const targetFreq = 50 + Math.abs(car.speed)*80;
+  engineHum.osc.frequency.exponentialRampToValueAtTime(Math.max(40,targetFreq), audioCtx.currentTime + 0.05);
+  engineHum.g.gain.exponentialRampToValueAtTime(0.02 + Math.abs(car.speed)*0.005, audioCtx.currentTime + 0.05);
+}
+
+// ------------------ Utilities ------------------
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+function rand(a,b){return a + Math.random()*(b-a);} 
+
+// ------------------ Spawn obstacles & pickups ------------------
+function spawnObstacle(){
+  const laneWidth = road.width / road.laneCount;
+  const lane = Math.floor(Math.random()*road.laneCount);
+  const ox = road.x + laneWidth*lane + laneWidth/2;
+  const type = Math.random() < 0.82 ? 'car' : 'barrier';
+  const w = type==='car'?36:laneWidth*0.9; const h = type==='car'?64:22;
+  const speed = 2 + Math.random()*3 + level*0.6;
+  obstacles.push({x:ox, y:-h, width:w, height:h, type, speed});
+}
+function spawnPickup(){
+  const laneWidth = road.width / road.laneCount;
+  const lane = Math.floor(Math.random()*road.laneCount);
+  const px = road.x + laneWidth*lane + laneWidth/2;
+  pickups.push({x:px, y:-20, width:22, height:22, type:'coin'});
+}
+
+// ------------------ Input ------------------
+window.addEventListener('keydown', e=>{ keys[e.key.toLowerCase()] = true; if(e.key===' '){e.preventDefault();} });
+window.addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('touchstart', e=>{ e.preventDefault(); for(const t of e.changedTouches){ const rect=canvas.getBoundingClientRect(); const tx=t.clientX-rect.left; touches[t.identifier] = tx < W/2 ? 'left' : 'right'; } }, {passive:false});
+canvas.addEventListener('touchend', e=>{ for(const t of e.changedTouches) delete touches[t.identifier]; }, {passive:false});
+
+// ------------------ Collision detection ------------------
+function aabbColl(a,b){ return Math.abs(a.x-b.x) < (a.width/2 + b.width/2) && Math.abs(a.y-b.y) < (a.height/2 + b.height/2); }
+
+// ------------------ Shop ------------------
+const shopPanel = document.getElementById('shopPanel');
+let shopOpen = false;
+function updateShopUI(){
+  const content = document.getElementById('shopContent');
+  content.innerHTML = `
+    <div class="small">Coins: ${coinsCollected}</div>
+    <div class="small" style="margin-top:6px">Buy upgrades (click):</div>
+    <div style="margin-top:6px">
+      <button onclick="buy('maxSpeed')">+Top Speed (${upgrades.maxSpeed.baseCost*(upgrades.maxSpeed.level+1)}c)</button>
+      <div class="small">Level: ${upgrades.maxSpeed.level}</div>
+    </div>
+    <div style="margin-top:6px">
+      <button onclick="buy('boostPower')">+Boost (${upgrades.boostPower.baseCost*(upgrades.boostPower.level+1)}c)</button>
+      <div class="small">Level: ${upgrades.boostPower.level}</div>
+    </div>
+    <div style="margin-top:6px">
+      <button onclick="buy('shield')">Buy Shield (${upgrades.shield.baseCost}c)</button>
+      <div class="small">Owned: ${upgrades.shield.level}</div>
+    </div>
+  `;
+}
+window.buy = function(which){
+  const item = upgrades[which];
+  const cost = item.baseCost * (which==='shield'?1:(item.level+1));
+  if(coinsCollected < cost) return alert('Not enough coins');
+  coinsCollected -= cost; document.getElementById('coinCount').innerText = coinsCollected;
+  item.level += 1;
+  if(which==='maxSpeed') car.maxSpeed = item.value + item.level*1.5;
+  if(which==='boostPower') upgrades.boostPower.value = 1 + item.level*0.6;
+  if(which==='shield'){ shieldLeft += 1; }
+  updateShopUI();
+}
+
+// ------------------ Game init & restart ------------------
+function init(){
+  obstacles = []; pickups = []; car.x = W/2; car.y = H-110; car.angle=0; car.speed=0; score=0; distance=0; obstacleTimer=0; gameOver=false; level=1; coinsCollected = Number(localStorage.getItem('coins')||0); document.getElementById('coinCount').innerText = coinsCollected; document.getElementById('levelDisplay').innerText = level; document.getElementById('bestScore').innerText = bestScore; updateShopUI();
+}
+
+// ------------------ Crash handler ------------------
+function crash(){
+  if(shieldLeft>0){ shieldLeft--; playBoost(); return; }
+  gameOver = true; playCrash();
+  if(score > bestScore){ bestScore = score; localStorage.setItem('bestScore', bestScore); document.getElementById('bestScore').innerText = bestScore; }
+}
+
+// ------------------ Draw helpers ------------------
+function roundRect(ctx,x,y,w,h,r,fill,stroke){ if(typeof r==='undefined') r=6; ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); if(fill) ctx.fill(); if(stroke) ctx.stroke(); }
+
+function drawRoad(){
+  // background grass
+  ctx.fillStyle = '#06110a'; ctx.fillRect(0,0,W,H);
+  // road
+  if(road.design===0){ ctx.fillStyle = '#222'; roundRect(ctx, road.x, 0, road.width, H, 12, true, false); }
+  else { ctx.fillStyle = '#1b2330'; roundRect(ctx, road.x, 0, road.width, H, 12, true, false); }
+  // side lines
+  ctx.fillStyle = '#0ea'; ctx.fillRect(road.x-6,0,6,H); ctx.fillRect(road.x+road.width,0,6,H);
+  // lane markers
+  const laneWidth = road.width/road.laneCount;
+  ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 4; ctx.setLineDash([30,20]);
+  for(let i=1;i<road.laneCount;i++){ const x = road.x + laneWidth*i; ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+  ctx.setLineDash([]);
+}
+
+function drawCar(){ ctx.save(); ctx.translate(car.x,car.y); ctx.rotate(car.angle); ctx.fillStyle = carSkins[carSkinIndex%carSkins.length]; roundRect(ctx, -car.width/2, -car.height/2, car.width, car.height, 8, true, false); ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.fillRect(-car.width/2+6, -car.height/2+8, car.width-12, 18); ctx.fillStyle = '#111'; ctx.fillRect(-car.width/2+4, car.height/2-12, 10, 7); ctx.fillRect(car.width/2-14, car.height/2-12, 10, 7); if(shieldLeft>0){ ctx.lineWidth=3; ctx.strokeStyle='rgba(100,200,255,0.7)'; ctx.beginPath(); ctx.arc(0,0,Math.max(car.width,car.height),0,Math.PI*2); ctx.stroke(); } ctx.restore(); }
+
+function drawObstacles(){ for(const ob of obstacles){ ctx.save(); ctx.translate(ob.x,ob.y); if(ob.type==='car'){ ctx.fillStyle = '#666'; roundRect(ctx,-ob.width/2,-ob.height/2,ob.width,ob.height,6,true,false); ctx.fillStyle='rgba(255,255,255,0.9)'; ctx.fillRect(-ob.width/2+6,-ob.height/2+6,ob.width-12,12);} else { ctx.fillStyle='#b86'; roundRect(ctx,-ob.width/2,-ob.height/2,ob.width,ob.height,4,true,false); } ctx.restore(); } }
+
+function drawPickups(){ for(const p of pickups){ ctx.save(); ctx.translate(p.x,p.y); ctx.fillStyle = 'gold'; ctx.beginPath(); ctx.arc(0,0,10,0,Math.PI*2); ctx.fill(); ctx.fillStyle='rgba(0,0,0,0.25)'; ctx.fillRect(-10,6,20,4); ctx.restore(); } }
+
+// ------------------ Update loop ------------------
+let spawnInterval = 1200;
+function update(now){
+  const dt = Math.min(40, now - lastTime); lastTime = now;
+  if(!gameOver){ engineHum(); }
+  if(gameOver){ draw(); requestAnimationFrame(update); return; }
+
+  // inputs
+  const left = keys['arrowleft'] || keys['a'] || Object.values(touches).includes('left');
+  const right = keys['arrowright'] || keys['d'] || Object.values(touches).includes('right');
+  const up = keys['arrowup'] || keys['w'];
+  const down = keys['arrowdown'] || keys['s'];
+  const boostKey = keys[' '];
+
+  if(left) car.angle = clamp(car.angle - 0.035 * (dt/16), -0.6, 0.6);
+  else if(right) car.angle = clamp(car.angle + 0.035 * (dt/16), -0.6, 0.6);
+  else car.angle *= 0.9;
+
+  if(up) car.speed = clamp(car.speed + car.accel * (dt/16), -2, car.maxSpeed);
+  else if(down) car.speed = clamp(car.speed - car.brake * (dt/16), -3, car.maxSpeed);
+  else car.speed = car.speed > 0 ? Math.max(0, car.speed - car.friction*(dt/16)) : Math.min(0, car.speed + car.friction*(dt/16));
+
+  if(boostKey && car.speed > 0){ playBoost(); car.speed = clamp(car.speed + upgrades.boostPower.value, -3, car.maxSpeed + 2); }
+
+  car.x += Math.sin(car.angle) * (car.speed * 1.8);
+  car.x = clamp(car.x, road.x + car.width/2 + 8, road.x + road.width - car.width/2 - 8);
+
+  const worldSpeed = 2 + car.speed * 0.85 + level*0.15;
+  for(const ob of obstacles) ob.y += ob.speed + worldSpeed;
+  for(const p of pickups) p.y += worldSpeed;
+
+  obstacles = obstacles.filter(o=>o.y < H + 220);
+  pickups = pickups.filter(p=>p.y < H + 120);
+
+  obstacleTimer += dt;
+  if(obstacleTimer > spawnInterval){ spawnObstacle(); if(Math.random() < 0.5) spawnPickup(); obstacleTimer = 0; spawnInterval = clamp(900 - level*20 + Math.random()*400, 520, 1400); }
+
+  distance += (worldSpeed * dt / 16); score = Math.floor(distance/2);
+  document.getElementById('levelDisplay').innerText = level;
+  document.getElementById('coinCount').innerText = coinsCollected;
+
+  // collisions
+  for(const ob of obstacles){ if(aabbColl(ob,car)){ crash(); break; } }
+  // pickup collisions
+  for(let i = pickups.length-1; i>=0; i--){ if(aabbColl(pickups[i],car)){ coinsCollected += 1; playCoin(); pickups.splice(i,1); localStorage.setItem('coins', coinsCollected); document.getElementById('coinCount').innerText = coinsCollected; updateShopUI(); } }
+
+  // level up every X distance
+  const newLevel = 1 + Math.floor(distance/800);
+  if(newLevel !== level){ level = newLevel; document.getElementById('levelDisplay').innerText = level; }
+
+  draw();
+  requestAnimationFrame(update);
+}
+
+// ------------------ Drawing all ------------------
+function draw(){ ctx.clearRect(0,0,W,H); drawRoad(); // horizon markers
+ for(let i=0;i<30;i++){ const y=(i*80 + (distance*6)%80); ctx.fillStyle='rgba(255,255,255,0.03)'; ctx.fillRect(road.x + road.width/2 - 2, y, 4, 30);} drawPickups(); drawObstacles(); drawCar(); // HUD
+ ctx.fillStyle='rgba(0,0,0,0.45)'; ctx.fillRect(10,10,220,72); ctx.fillStyle='#fff'; ctx.font='16px system-ui'; ctx.fillText('Score: '+score,20,34); ctx.fillText('Speed: '+car.speed.toFixed(1),20,56);
+ if(gameOver){ ctx.fillStyle='rgba(0,0,0,0.7)'; ctx.fillRect(W/2-220,H/2-90,440,180); ctx.fillStyle='#fff'; ctx.font='34px system-ui'; ctx.textAlign='center'; ctx.fillText('CRASH!',W/2,H/2-20); ctx.font='18px system-ui'; ctx.fillText('Final score: '+score+'  •  Coins: '+coinsCollected, W/2, H/2+10); ctx.fillStyle='#2b8cff'; ctx.fillRect(W/2-70,H/2+28,140,36); ctx.fillStyle='#fff'; ctx.fillText('Restart (R)', W/2, H/2+52); ctx.textAlign='start'; }
+}
+
+// ------------------ Extras: UI interactions ------------------
+window.addEventListener('keydown', e=>{
+  if(e.key.toLowerCase()==='r') init();
+  if(e.key.toLowerCase()==='u'){ shopOpen = !shopOpen; shopPanel.style.flex = shopOpen ? '1' : ''; shopPanel.querySelector('#shopContent').style.display = shopOpen ? 'block' : 'none'; }
+  if(e.key.toLowerCase()==='c'){ carSkinIndex = (carSkinIndex+1) % carSkins.length; }
+  if(e.key.toLowerCase()==='v'){ road.design = (road.design+1)%2; }
+});
+
+// ensure shop content is initially hidden
+document.getElementById('shopContent').style.display = 'none';
+
+// restart button
+document.getElementById('restart').addEventListener('click', init);
+
+// save best score on unload
+window.addEventListener('beforeunload', ()=>{ localStorage.setItem('bestScore', bestScore); localStorage.setItem('coins', coinsCollected); });
+
+// init & start
+init(); updateShopUI(); requestAnimationFrame(update);
+</script>
+</body>
+</html>
